@@ -7,6 +7,7 @@ import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ApplicationInfo
 import android.net.VpnService
 import android.os.Build
 import android.os.IBinder
@@ -40,13 +41,11 @@ class AppBlockVpnService : VpnService() {
         val preferences = getSharedPreferences(MainActivity.PREFERENCES, MODE_PRIVATE)
         var established: ParcelFileDescriptor? = null
         try {
-            val requestedPackages = preferences.getStringSet(
-                MainActivity.BLOCKED_PACKAGES,
-                emptySet()
-            ).orEmpty()
-            val blockedPackages = packageManager.getInstalledApplications(0)
-                .filter { it.packageName != packageName && it.uid >= FIRST_APPLICATION_UID }
-                .groupBy { it.uid }
+            val installed = packageManager.getInstalledApplications(0)
+                .filter { it.uid != applicationInfo.uid && it.uid >= FIRST_APPLICATION_UID }
+            val requestedPackages = preferences.getStringSet(MainActivity.BLOCKED_PACKAGES, null)
+                ?: migrateBlockedPackages(preferences, installed)
+            val blockedPackages = installed.groupBy { it.uid }
                 .filterValues { sameUidApps ->
                     sameUidApps.all { it.packageName in requestedPackages }
                 }
@@ -127,6 +126,33 @@ class AppBlockVpnService : VpnService() {
             .apply()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelfResult(startId)
+    }
+
+    private fun migrateBlockedPackages(
+        preferences: android.content.SharedPreferences,
+        installed: List<ApplicationInfo>
+    ): Set<String> {
+        val oldAllowed = preferences.getStringSet("allowed_packages", null)
+        val blockedSystem = preferences.getStringSet("blocked_system_packages", emptySet()).orEmpty()
+        val blocked = if (oldAllowed == null) {
+            installed.map { it.packageName }.toSet()
+        } else {
+            installed.groupBy { it.uid }.values
+                .filter { sameUidApps ->
+                    sameUidApps.all { app ->
+                        if ((app.flags and ApplicationInfo.FLAG_SYSTEM) != 0) {
+                            app.packageName in blockedSystem
+                        } else {
+                            app.packageName !in oldAllowed
+                        }
+                    }
+                }
+                .flatten()
+                .map { it.packageName }
+                .toSet()
+        }
+        preferences.edit().putStringSet(MainActivity.BLOCKED_PACKAGES, blocked).apply()
+        return blocked
     }
 
     private fun reportError(startId: Int, message: String) {
